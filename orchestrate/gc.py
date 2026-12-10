@@ -8,11 +8,15 @@ the session is gone, so merged worktrees pile up and hold Docker networks, ports
 Orchestrate runs this at setup, address-review after a merge it saw.
 
 For each worktree other than the main checkout:
-  - skipped when it has uncommitted changes, or a live claim (<git-dir>/orchestrate-claim
-    whose pid is alive on this host), or no PR, or a PR that is open;
+  - skipped when it has a live claim (<git-dir>/orchestrate-claim whose pid is alive on this
+    host), or no PR, or a PR that is not merged; one with uncommitted changes is named so;
   - when its PR has merged: `make worktree-teardown` there if the Makefile has that target,
     else `docker compose -p <folder name> down -v --remove-orphans` when docker is present;
-    then `git worktree remove --force` and `git branch -D`.
+    then `git worktree remove --force` and `git branch -D`. Uncommitted changes do not keep a
+    merged worktree: what the PR merged is the work, and what is left is almost always a file
+    a tool wrote (`next dev` writing AGENTS.md, a lock file, a cache), so they go with it, and
+    its line names the paths discarded. (Before 2026-12-10 they kept it, and every queue
+    close-out of a crm epic failed on an AGENTS.md that `next dev` had written.)
 For each merged branch named <epic>/<slug>: `bd close <epic>` with the PR number when the
 epic is still open, and a list of the beads under it that are still open, which need a
 person or the orchestrator to settle (done but never closed, dropped, or a real follow-up).
@@ -66,6 +70,15 @@ def claimed(wt):
         return True
 
 
+def dirty(wt, shown=5):
+    """The worktree's uncommitted paths as one short phrase, or "" when it is clean."""
+    paths = [line[3:] for line in run("git", "status", "--porcelain", cwd=wt).stdout.splitlines()
+             if line.strip()]
+    if len(paths) > shown:
+        return ", ".join(paths[:shown]) + f" and {len(paths) - shown} more"
+    return ", ".join(paths)
+
+
 main = run("git", "rev-parse", "--show-toplevel", cwd=repo, check=True).stdout.strip()
 worktrees = []
 cur = {}
@@ -85,24 +98,25 @@ for wt in worktrees:
     if not os.path.isdir(path):
         kept.append(f"{name}: folder missing (git worktree prune would drop it)")
         continue
-    if run("git", "status", "--porcelain", cwd=path).stdout.strip():
-        kept.append(f"{name}: dirty, left alone")
-        continue
+    dirt = dirty(path)
     if claimed(path):
         kept.append(f"{name}: claimed by a live run, left alone")
         continue
     pr = pr_for(branch)
     if not pr:
-        kept.append(f"{name}: {branch} has no PR")
+        kept.append(f"{name}: {branch} has no PR" + (", dirty" if dirt else ""))
         continue
     if pr["state"] != "MERGED":
-        kept.append(f"{name}: PR #{pr['number']} is {pr['state'].lower()}")
+        kept.append(f"{name}: PR #{pr['number']} is {pr['state'].lower()}"
+                    + (", dirty" if dirt else ""))
         continue
     merged = (pr.get("mergedAt") or "")[:10]
     m = re.match(r"([a-z0-9]+-[a-z0-9]+)(?:\.\d+)*/", branch)
     if m:
         epics.setdefault(m.group(1), pr["number"])
-    removed.append(f"{name}: {branch} merged in PR #{pr['number']} on {merged}")
+    removed.append(f"{name}: {branch} merged in PR #{pr['number']} on {merged}"
+                   + (f"; {'discarded' if apply else 'would discard'} uncommitted {dirt}"
+                      if dirt else ""))
     if not apply:
         continue
     if run("make", "-n", "worktree-teardown", cwd=path).returncode == 0:
